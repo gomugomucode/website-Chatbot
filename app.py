@@ -1,13 +1,69 @@
-
+import os
+import re
 import sys
+from pathlib import Path
+
 import streamlit as st
 from langchain_community.document_loaders import WebBaseLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings, HuggingFaceEndpoint
+from langchain_huggingface import (
+    HuggingFaceEmbeddings,
+    HuggingFaceEndpoint,
+    ChatHuggingFace,
+)
 from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_core.prompts import PromptTemplate
-from langchain_core.runnables import RunnablePassthrough
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough, RunnableLambda
 from langchain_core.output_parsers import StrOutputParser
+
+# ======================
+# 0. Config helpers
+# ======================
+MODEL_ID = "Qwen/Qwen3-14B"  # alternative: "openai/gpt-oss-20b"
+
+
+def get_hf_token():
+    """Load the HF token without printing or logging it."""
+    token = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    if token:
+        return token.strip()
+    try:
+        token = st.secrets.get("HF_TOKEN")  # .streamlit/secrets.toml
+        if token:
+            return token.strip()
+    except Exception:
+        pass
+    token_file = Path(__file__).parent / "hftoken"  # local, git-ignored
+    if token_file.exists():
+        return token_file.read_text(encoding="utf-8").strip()
+    return None
+
+
+@st.cache_resource
+def build_llm():
+    token = get_hf_token()
+    if not token:
+        st.error("No Hugging Face token found. Set HF_TOKEN or add an `hftoken` file.")
+        st.stop()
+    endpoint = HuggingFaceEndpoint(
+        repo_id=MODEL_ID,
+        task="text-generation",   # ChatHuggingFace uses chat_completion under the hood
+        provider="auto",          # let HF pick an available inference provider
+        huggingfacehub_api_token=token,
+        max_new_tokens=512,
+        temperature=0.3,
+    )
+    return ChatHuggingFace(llm=endpoint)
+
+
+def strip_think(text: str) -> str:
+    # Qwen3 may emit <think>...</think>; hide it from the displayed answer
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def format_docs(docs):
+    return "\n\n".join(doc.page_content for doc in docs)
+
 
 # ======================
 # 1. Page Settings
@@ -31,28 +87,24 @@ with st.sidebar:
 if process_button and url:
     with st.spinner("Reading the website... Please wait"):
         try:
-            # --- Step A: Load the webpage ---
             loader = WebBaseLoader(url)
             documents = loader.load()
 
-            # --- Step B: Split into small chunks ---
             text_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=1000,      # each chunk ~1000 characters
-                chunk_overlap=200     # overlap so meaning is not lost
+                chunk_size=1000,
+                chunk_overlap=200,
             )
             chunks = text_splitter.split_documents(documents)
 
-            # --- Step C: Create Embeddings ---
             embeddings = HuggingFaceEmbeddings(
                 model_name="sentence-transformers/all-MiniLM-L6-v2"
             )
 
-            # --- Step D: Store in vector database ---
             vectorstore = InMemoryVectorStore.from_documents(chunks, embeddings)
 
-            # Save in session so we can use later
             st.session_state.vectorstore = vectorstore
             st.session_state.processed = True
+            st.session_state.messages = []  # reset chat for the new site
             st.success(f"Website processed successfully! ({len(chunks)} chunks created)")
 
         except Exception as e:
@@ -61,68 +113,54 @@ if process_button and url:
 # ======================
 # 4. Chat Interface
 # ======================
-if "processed" in st.session_state and st.session_state.processed:
+if st.session_state.get("processed"):
 
-    # Initialize chat history
     if "messages" not in st.session_state:
         st.session_state.messages = []
 
-    # Show previous messages
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
-    # User question
     if question := st.chat_input("Ask a question about the website..."):
-        # Add user message
         st.session_state.messages.append({"role": "user", "content": question})
         with st.chat_message("user"):
             st.markdown(question)
 
-        # --- Generate Answer ---
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
+                try:
+                    retriever = st.session_state.vectorstore.as_retriever(
+                        search_kwargs={"k": 4}
+                    )
 
-                # Retrieve relevant chunks
-                retriever = st.session_state.vectorstore.as_retriever(search_kwargs={"k": 4})
+                    prompt = ChatPromptTemplate.from_messages([
+                        (
+                            "system",
+                            "You are a helpful assistant. Answer the question only "
+                            "using the following context from the website. If the "
+                            "answer is not in the context, say \"I don't know based "
+                            "on the website content.\"\n\nContext:\n{context}",
+                        ),
+                        ("human", "{question}"),
+                    ])
 
-                # Create the LLM (Hugging Face)
-                llm = HuggingFaceEndpoint(
-                    repo_id="HuggingFaceH4/zephyr-7b-beta",   # good free model
-                    temperature=0.3,
-                    max_new_tokens=512
-                )
+                    rag_chain = (
+                        {
+                            "context": retriever | format_docs,
+                            "question": RunnablePassthrough(),
+                        }
+                        | prompt
+                        | build_llm()
+                        | StrOutputParser()
+                        | RunnableLambda(strip_think)
+                    )
 
-                # Prompt template (very important)
-                template = """You are a helpful assistant. 
-Answer the question only using the following context from the website.
-If the answer is not in the context, say "I don't know based on the website content."
-
-Context:
-{context}
-
-Question: {question}
-
-Answer:"""
-
-                prompt = PromptTemplate.from_template(template)
-
-                # Create the chain
-                def format_docs(docs):
-                    return "\n\n".join(doc.page_content for doc in docs)
-
-                rag_chain = (
-                    {"context": retriever | format_docs, "question": RunnablePassthrough()}
-                    | prompt
-                    | llm
-                    | StrOutputParser()
-                )
-
-                # Get the answer
-                answer = rag_chain.invoke(question)
+                    answer = rag_chain.invoke(question)
+                except Exception as e:
+                    answer = f"Error while generating the answer: {e}"
                 st.markdown(answer)
 
-        # Save assistant reply
         st.session_state.messages.append({"role": "assistant", "content": answer})
 
 else:
